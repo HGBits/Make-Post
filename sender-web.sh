@@ -182,6 +182,144 @@ _process_webhook_line() {
     return 0
 }
 
+# ---- Ajuda ------------------------------------------------------------------
+# send_msg --help             -> essencial (uso, tipos, opções principais)
+# send_msg --help <seção>     -> detalhe de uma seção (ver _send_msg_help_sections)
+
+_send_msg_help_essencial() {
+    cat << 'EOF'
+send_msg — envia um arquivo Markdown para webhooks (Discord, Fluxer, Stoat)
+
+USO:
+    send_msg <Tipo> <Arquivo.md> [Título] [Opções]
+    send_msg --listar
+
+TIPOS:
+    Simples | Elegante | Alerta | Dinamico      (Dinamico exige [Título])
+
+OPÇÕES PRINCIPAIS:
+    --to <nome>           Envia só para os destinos que casarem
+    -f, --file <arquivo>  Anexa um arquivo (Discord/Fluxer)
+    --listar              Lista os destinos cadastrados
+    -h, --help [seção]    Esta ajuda, ou o detalhe de uma seção
+
+EXEMPLO:
+    send_msg Elegante ./notas.md --to "Devs"
+
+MAIS DETALHES:  send_msg --help <seção>
+    tipos  opcoes  webhooks  ambiente  exemplos  tudo
+EOF
+}
+
+_send_msg_help_tipos() {
+    cat << 'EOF'
+TIPOS DE MENSAGEM:
+    Simples         Texto puro sem caixa de destaque.
+    Elegante        Caixa de Embed colorida, com timestamp automático (Discord/Fluxer).
+    Alerta          Como Elegante + menção "@everyone" (pede confirmação se --to não for usado).
+    Dinamico        Como Elegante + [Título] personalizado na primeira parte.
+
+PARÂMETROS POSICIONAIS:
+    <Tipo>          Estilo visual da mensagem (obrigatório).
+    <Arquivo.md>    Caminho do arquivo Markdown contendo o texto da mensagem.
+    [Título]        Título do Embed. Obrigatório apenas quando <Tipo> for "Dinamico".
+EOF
+}
+
+_send_msg_help_opcoes() {
+    cat << 'EOF'
+OPÇÕES:
+    -h, --help [seção]    Exibe a ajuda (essencial) ou o detalhe de uma seção.
+    --to <nome>           Filtra os destinatários. Casa por substring contra "Servidor",
+                          "Canal", "Servidor - Canal" OU o nome da plataforma
+                          (discord/fluxer/stoat). Aceita múltiplos alvos separados
+                          por vírgula (ex: --to "Devs,stoat").
+    -f, --file <arquivo>  Anexa um arquivo local (só Discord/Fluxer — Stoat ignora
+                          anexos, ver PREMISSAS no topo do script).
+    --mention <texto>     Texto da menção no tipo Alerta.
+    --color <cor>         Cor do embed em hex (#3498db) ou decimal (3447003).
+    --listar              Exibe a lista de servidores/canais/plataformas cadastrados e encerra.
+EOF
+}
+
+_send_msg_help_webhooks() {
+    cat << 'EOF'
+FORMATO DO ARQUIVO DE WEBHOOKS (~/.webhooks.txt):
+    Uma linha "# nome" antes de um bloco define o nome do SERVIDOR.
+    Cada "# nome" seguinte, antes de uma URL, define o CANAL daquela URL.
+    Uma linha em branco encerra o bloco do servidor atual.
+    Cada URL leva o prefixo "plataforma|" (discord, fluxer ou stoat).
+    O prefixo é opcional só pra discord.com/discordapp.com (compat. antiga).
+
+        # servidor1
+        # canal-geral
+        discord|https://discord.com/api/webhooks/...
+        # canal-anuncios
+        fluxer|https://fluxer.app/api/webhooks/...
+        # canal-random
+        stoat|https://stoat.chat/api/webhooks/...
+
+        # servidor2
+        discord|https://discord.com/api/webhooks/...#rotulo extra
+EOF
+}
+
+_send_msg_help_ambiente() {
+    cat << 'EOF'
+CONFIGURAÇÃO E AMBIENTE:
+    Arquivo de webhooks:  ~/.webhooks.txt  (ou MSG_WEBHOOKS_FILE)
+    Arquivo de log:       ~/.webhooks.log  (ou MSG_WEBHOOKS_LOG)
+    Dependências:         'jq' e 'curl' devem estar instalados no sistema.
+    Permissão:            o arquivo de webhooks guarda credenciais; use chmod 600.
+EOF
+}
+
+_send_msg_help_exemplos() {
+    cat << 'EOF'
+EXEMPLOS:
+    1. Enviar um aviso simples para todos os webhooks configurados:
+       send_msg Simples ./notas.md
+
+    2. Enviar embed com título só para os alvos do Stoat:
+       send_msg Dinamico ./release.md "Release v2.0" --to "stoat"
+
+    3. Enviar um alerta com anexo, só pra Discord e Fluxer:
+       send_msg Alerta ./build_log.txt -f ./build.zip --to "discord,fluxer"
+
+    4. Listar os destinatários cadastrados:
+       send_msg --listar
+EOF
+}
+
+_send_msg_help() {
+    local section="${1,,}"
+    case "$section" in
+        "")
+            _send_msg_help_essencial ;;
+        tipos|tipo)
+            _send_msg_help_tipos ;;
+        opcoes|opções|opcao|opção|flags)
+            _send_msg_help_opcoes ;;
+        webhooks|webhook|arquivo)
+            _send_msg_help_webhooks ;;
+        ambiente|config|configuracao|configuração)
+            _send_msg_help_ambiente ;;
+        exemplos|exemplo)
+            _send_msg_help_exemplos ;;
+        tudo|all|completo)
+            _send_msg_help_essencial; echo
+            _send_msg_help_tipos; echo
+            _send_msg_help_opcoes; echo
+            _send_msg_help_webhooks; echo
+            _send_msg_help_ambiente; echo
+            _send_msg_help_exemplos ;;
+        *)
+            echo "Seção desconhecida: '$1'"
+            echo "Seções: tipos  opcoes  webhooks  ambiente  exemplos  tudo"
+            return 1 ;;
+    esac
+}
+
 send_msg() {
     # 1. Caminho da lista de webhooks, log e limites
     local WEBHOOKS_FILE="${MSG_WEBHOOKS_FILE:-$HOME/.webhooks.txt}"
@@ -190,14 +328,21 @@ send_msg() {
     local COLOR_ALERTA=16766720   # amarelo
     local MENTION_TEXT="Nova atualização disponível!"
 
-    # 2. Parse de flags (--to, --file, --listar, --help, --mention, --color)
-    local ONLY_LIST="" LISTAR=0 SHOW_HELP=0 COLOR_OVERRIDE=""
+    # 2. Parse de flags (--to, --file, --listar, --help [seção], --mention, --color)
+    local ONLY_LIST="" LISTAR=0 SHOW_HELP=0 HELP_SECTION="" COLOR_OVERRIDE=""
     local -a ATTACHMENTS=()
     local ARGS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help)
-                SHOW_HELP=1; shift ;;
+                SHOW_HELP=1; shift
+                # Seção opcional: só consome o próximo argumento se ainda não
+                # houve posicionais e ele não for uma flag (ex: --help webhooks)
+                if [[ $# -gt 0 && "$1" != -* && ${#ARGS[@]} -eq 0 ]]; then
+                    HELP_SECTION="$1"; shift
+                fi ;;
+            --help=*)
+                SHOW_HELP=1; HELP_SECTION="${1#--help=}"; shift ;;
             --to)
                 ONLY_LIST="$2"; shift 2 ;;
             --to=*)
@@ -224,77 +369,8 @@ send_msg() {
 
     # 2a. Exibe o --help prioritariamente (sem exigir dependências ou arquivos)
     if [[ "$SHOW_HELP" -eq 1 ]]; then
-        cat << 'EOF'
-USO:
-    send_msg <Tipo> <Arquivo.md> [Título] [Opções]
-    send_msg --listar
-
-DESCRIÇÃO:
-    Envia o conteúdo de um arquivo Markdown para webhooks do Discord,
-    Fluxer e Stoat configurados num único arquivo. Suporta divisão
-    automática de mensagens longas, envio de anexos (Discord/Fluxer),
-    cor/timestamp de embed e retry em erros HTTP (429/5xx).
-
-PARÂMETROS POSICIONAIS:
-    <Tipo>          Estilo visual da mensagem (obrigatório).
-    <Arquivo.md>    Caminho do arquivo Markdown contendo o texto da mensagem.
-    [Título]        Título do Embed. Obrigatório apenas quando <Tipo> for "Dinamico".
-
-TIPOS DE MENSAGEM:
-    Simples         Texto puro sem caixa de destaque.
-    Elegante        Caixa de Embed colorida, com timestamp automático (Discord/Fluxer).
-    Alerta          Como Elegante + menção "@everyone" (pede confirmação se --to não for usado).
-    Dinamico        Como Elegante + [Título] personalizado na primeira parte.
-
-OPÇÕES:
-    -h, --help            Exibe esta mensagem de ajuda.
-    --to <nome>           Filtra os destinatários. Casa por substring contra "Servidor",
-                          "Canal", "Servidor - Canal" OU o nome da plataforma
-                          (discord/fluxer/stoat). Aceita múltiplos alvos separados
-                          por vírgula (ex: --to "Devs,stoat").
-    -f, --file <arquivo>  Anexa um arquivo local (só Discord/Fluxer — Stoat ignora
-                          anexos, ver PREMISSAS no topo do script).
-    --mention <texto>     Texto da menção no tipo Alerta.
-    --color <cor>         Cor do embed em hex (#3498db) ou decimal (3447003).
-    --listar              Exibe a lista de servidores/canais/plataformas cadastrados e encerra.
-
-FORMATO DO ARQUIVO DE WEBHOOKS (~/.webhooks.txt):
-    Uma linha "# nome" antes de um bloco define o nome do SERVIDOR.
-    Cada "# nome" seguinte, antes de uma URL, define o CANAL daquela URL.
-    Uma linha em branco encerra o bloco do servidor atual.
-    Cada URL leva o prefixo "plataforma|" (discord, fluxer ou stoat).
-    O prefixo é opcional só pra discord.com/discordapp.com (compat. antiga).
-
-        # servidor1
-        # canal-geral
-        discord|https://discord.com/api/webhooks/...
-        # canal-anuncios
-        fluxer|https://fluxer.app/api/webhooks/...
-        # canal-random
-        stoat|https://stoat.chat/api/webhooks/...
-
-        # servidor2
-        discord|https://discord.com/api/webhooks/...#rotulo extra
-
-CONFIGURAÇÃO E AMBIENTE:
-    Arquivo de webhooks:  ~/.webhooks.txt  (ou MSG_WEBHOOKS_FILE)
-    Arquivo de log:       ~/.webhooks.log  (ou MSG_WEBHOOKS_LOG)
-    Dependências:         'jq' e 'curl' devem estar instalados no sistema.
-
-EXEMPLOS:
-    1. Enviar um aviso simples para todos os webhooks configurados:
-       send_msg Simples ./notas.md
-
-    2. Enviar embed com título só para os alvos do Stoat:
-       send_msg Dinamico ./release.md "Release v2.0" --to "stoat"
-
-    3. Enviar um alerta com anexo, só pra Discord e Fluxer:
-       send_msg Alerta ./build_log.txt -f ./build.zip --to "discord,fluxer"
-
-    4. Listar os destinatários cadastrados:
-       send_msg --listar
-EOF
-        return 0
+        _send_msg_help "$HELP_SECTION"
+        return $?
     fi
 
     # 3. Validações iniciais de ambiente
@@ -367,7 +443,7 @@ EOF
         echo "Sintaxe: send_msg <Tipo> <Arquivo.md> [Título] [--to nome] [-f anexo] [--listar]"
         echo ""
         echo "Tipos disponíveis: Simples | Elegante | Alerta | Dinamico"
-        echo "Use 'send_msg --help' para ver a documentação completa."
+        echo "Use 'send_msg --help' (essencial) ou 'send_msg --help tudo' (completo)."
         return 1
     fi
 
