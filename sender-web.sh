@@ -26,6 +26,15 @@
 #     plataformas, mas isso só dispara notificação de fato no Discord/Fluxer.
 #     No Stoat não há confirmação de que um webhook consiga mencionar
 #     @everyone de verdade — o texto vai, o ping pode não disparar.
+#   - MODO BLOG (posts do hgbits.github.io): o conversor de Markdown é um awk
+#     POSIX embutido; foi testado com mawk. A imagem de capa vai em
+#     embed.image no Discord/Fluxer (Fluxer assumido igual ao Discord, sem
+#     teste real); o Stoat não recebe capa (a mídia de embed de webhook lá é
+#     um anexo já enviado, não uma URL). Cabeçalhos (#, ##, ###) e links
+#     [texto](url) dentro do embed são renderizados pelo Discord; nas outras
+#     plataformas isso é assumido, não confirmado.
+#   - Posts +18 não têm o corpo enviado por padrão (ver --forcar-18): o blog
+#     os esconde atrás de um age gate que um webhook não tem como reproduzir.
 # ============================================================================
 
 # ---- Configuração por plataforma -------------------------------------------
@@ -34,6 +43,7 @@ declare -A PLATFORM_EMBED_LIMIT=(   [discord]=4096 [fluxer]=4096 [stoat]=4096 )
 declare -A PLATFORM_COLOR_KEY=(     [discord]=color [fluxer]=color [stoat]=colour )
 declare -A PLATFORM_SUPPORTS_TS=(   [discord]=1 [fluxer]=1 [stoat]=0 )
 declare -A PLATFORM_SUPPORTS_ATTACH=( [discord]=1 [fluxer]=1 [stoat]=0 )
+declare -A PLATFORM_SUPPORTS_IMAGE=(  [discord]=1 [fluxer]=1 [stoat]=0 )
 declare -A PLATFORM_DISPLAY=( [discord]="Discord" [fluxer]="Fluxer" [stoat]="Stoat" )
 
 # ---- Funções auxiliares -----------------------------------------------------
@@ -86,13 +96,15 @@ _detect_platform_from_url() {
 }
 
 # Monta um objeto de embed (JSON) já adaptado à plataforma: usa a chave de
-# cor certa (color/colour), inclui "title" só se não vazio, e só inclui
-# "timestamp" se a plataforma suportar.
+# cor certa (color/colour), inclui "title"/"url" só se não vazios, só inclui
+# "timestamp" se a plataforma suportar e só inclui "image" (capa) se a
+# plataforma suportar.
 _build_embed_json() {
-    local platform="$1" desc="$2" color="$3" title="$4" ts="$5"
+    local platform="$1" desc="$2" color="$3" title="$4" ts="$5" url="${6:-}" image="${7:-}"
     local color_key="${PLATFORM_COLOR_KEY[$platform]}"
-    local include_ts="false"
+    local include_ts="false" include_img="false"
     [[ "${PLATFORM_SUPPORTS_TS[$platform]}" -eq 1 ]] && include_ts="true"
+    [[ "${PLATFORM_SUPPORTS_IMAGE[$platform]}" -eq 1 ]] && include_img="true"
 
     jq -n \
         --arg desc "$desc" \
@@ -100,11 +112,16 @@ _build_embed_json() {
         --argjson color "$color" \
         --arg title "$title" \
         --arg ts "$ts" \
+        --arg url "$url" \
+        --arg image "$image" \
         --argjson includeTs "$include_ts" \
+        --argjson includeImg "$include_img" \
         '
         {description: $desc}
         + {($colorKey): $color}
         + (if ($title != "") then {title: $title} else {} end)
+        + (if ($url != "") then {url: $url} else {} end)
+        + (if ($includeImg and $image != "") then {image: {url: $image}} else {} end)
         + (if $includeTs then {timestamp: $ts} else {} end)
         '
 }
@@ -182,6 +199,471 @@ _process_webhook_line() {
     return 0
 }
 
+# ---- Modo blog ----------------------------------------------------------------
+# Lê posts no formato do blog (hgbits.github.io): front matter "chave: valor"
+# entre linhas '---' e corpo em Markdown. O parser de front matter espelha o
+# parse_frontmatter() do build.py: uma propriedade simples por linha, sem YAML.
+
+# Valor de front matter normalizado como o build.py faz: tira \ " ' das
+# pontas e converte pra minúsculas (classification, authorship, breaks...).
+_blog_norm() {
+    local v="$1"
+    v="$(_trim "$v")"
+    while [[ "$v" == [\\\"\']* ]]; do v="${v:1}"; done
+    while [[ "$v" == *[\\\"\'] ]]; do v="${v%?}"; done
+    printf '%s' "${v,,}"
+}
+
+# Percent-encoding (RFC 3986): só A-Za-z0-9 - _ . ~ ficam intactos.
+_urlencode() {
+    jq -rn --arg s "$1" '$s|@uri'
+}
+
+# "2026-11-12" -> "12 nov 2026" (igual ao format_date do build.py; data
+# inválida volta como veio).
+_blog_format_date() {
+    local iso="$1"
+    local -a meses=("" jan fev mar abr mai jun jul ago set out nov dez)
+    if [[ "$iso" =~ ^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})$ ]] \
+        && date -d "$iso" &>/dev/null; then
+        printf '%02d %s %s' "$((10#${BASH_REMATCH[3]}))" \
+            "${meses[$((10#${BASH_REMATCH[2]}))]}" "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "$iso"
+    fi
+}
+
+# Minutos de leitura como no build.py: max(1, round(palavras/200)), com o
+# arredondamento "para o par mais próximo" do round() do Python.
+_blog_reading_time() {
+    local words="$1" q r
+    q=$(( words / 200 )); r=$(( words % 200 ))
+    if (( r > 100 )) || (( r == 100 && q % 2 == 1 )); then q=$(( q + 1 )); fi
+    (( q < 1 )) && q=1
+    printf '%d' "$q"
+}
+
+# Lê o front matter de $1 em BLOG_FM (array associativo do chamador) e marca
+# BLOG_HAS_FM / BLOG_BODY_START (1ª linha do corpo). Retorna 1 sem front matter.
+_blog_parse_frontmatter() {
+    local file="$1" line n=0 closed=0
+    BLOG_HAS_FM=0; BLOG_BODY_START=1; BLOG_FM=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$(( n + 1 ))
+        line="${line%$'\r'}"
+        if (( n == 1 )); then
+            [[ "$line" =~ ^---[[:space:]]*$ ]] || return 1
+            continue
+        fi
+        if [[ "$line" =~ ^---[[:space:]]*$ ]]; then closed=1; break; fi
+        if [[ "$line" == *:* ]]; then
+            BLOG_FM["$(_trim "${line%%:*}")"]="$(_trim "${line#*:}")"
+        fi
+    done < "$file"
+    if (( ! closed )); then BLOG_FM=(); return 1; fi
+    BLOG_HAS_FM=1; BLOG_BODY_START=$(( n + 1 ))
+    return 0
+}
+
+# Conversor Markdown do blog -> Discord (awk POSIX, roda com LC_ALL=C).
+IFS= read -r -d '' _BLOG_AWK_PROG <<'AWK' || true
+# Converte o corpo Markdown de um post do blog para o dialeto do Discord.
+# Espelha as regras de markdown_to_html() do build.py (mesmo subconjunto:
+# código, imagem em bloco, tabela, # ## ###, citação, lista com "- ",
+# parágrafo) e escreve Markdown em vez de HTML.
+# Entrada: corpo do post (sem front matter). Variáveis via ENVIRON:
+#   BLOG_SITE  URL base do site        BLOG_DIR    pasta do arquivo de origem
+#   BLOG_HARD  1 = quebra de linha simples vira quebra (poesia / breaks)
+#   BLOG_TITLE título do post (um "# " inicial igual a ele é descartado)
+# Saída: 1ª linha = URL absoluta da capa (vazia se não houver); o resto é o
+# corpo convertido.
+
+function trim(s)  { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function rtrim(s) { sub(/[ \t\r]+$/, "", s); return s }
+function startswith(s, p) { return substr(s, 1, length(p)) == p }
+
+function init(   i, c) {
+    for (i = 1; i < 256; i++) {
+        c = sprintf("%c", i)
+        ORD[c] = i
+        CHR[sprintf("%02X", i)] = c
+    }
+}
+
+# Percent-encoding. strict=1: só A-Za-z0-9 . _ ~ - ficam (slugs de post);
+# strict=0: mantém também os delimitadores de URL já existentes.
+function urlenc(s, strict,   i, c, out) {
+    out = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c ~ /[A-Za-z0-9._~-]/ || (!strict && index("/:?#@!$&'()*+,;=%[]", c)))
+            out = out c
+        else
+            out = out sprintf("%%%02X", ORD[c])
+    }
+    return out
+}
+
+function urldec(s,   i, c, h, out) {
+    out = ""; i = 1
+    while (i <= length(s)) {
+        c = substr(s, i, 1); h = toupper(substr(s, i + 1, 2))
+        if (c == "%" && h ~ /^[0-9A-F][0-9A-F]$/) { out = out CHR[h]; i += 3 }
+        else { out = out c; i++ }
+    }
+    return out
+}
+
+# Comprimento em caracteres UTF-8 (conta bytes que não são de continuação).
+function u8len(s,   i, n, o) {
+    n = 0
+    for (i = 1; i <= length(s); i++) {
+        o = ORD[substr(s, i, 1)]
+        if (o < 128 || o > 191) n++
+    }
+    return n
+}
+
+function exists(path,   r, dummy) {
+    r = (getline dummy < path)
+    if (r >= 0) { close(path); return 1 }
+    return 0
+}
+
+# src de imagem -> URL absoluta (no build.py: resolve_src com root "../").
+function abs_src(src) {
+    if (src ~ /^([A-Za-z][A-Za-z0-9+.-]*:)?\/\//) return src
+    if (src ~ /^#/) return ""
+    if (src ~ /^\//) return SITE urlenc(src, 0)
+    return SITE "/" urlenc(src, 0)
+}
+
+# href de link -> URL absoluta, ou "" quando não dá pra resolver (vira só o
+# texto). Links para .md viram a página gerada, se o arquivo existir ao lado
+# (como o post_links do build.py).
+function resolve_href(h,   path, frag, qry, k, fn, stem) {
+    sub(/[ \t].*$/, "", h)
+    if (h == "") return ""
+    if (h ~ /^[A-Za-z][A-Za-z0-9+.-]*:/ || h ~ /^\/\//) return h
+    if (h ~ /^#/) return ""
+    frag = ""; qry = ""; path = h
+    k = index(path, "#"); if (k) { frag = substr(path, k); path = substr(path, 1, k - 1) }
+    k = index(path, "?"); if (k) { qry = substr(path, k); path = substr(path, 1, k - 1) }
+    if (tolower(path) ~ /\.md$/) {
+        fn = urldec(path); sub(/.*\//, "", fn)
+        if (exists(DIR "/" fn)) {
+            stem = fn; sub(/\.[^.]*$/, "", stem)
+            return SITE "/posts/" urlenc(stem, 1) ".html" qry frag
+        }
+        return ""
+    }
+    if (path ~ /^\//) return SITE urlenc(h, 0)
+    return SITE "/posts/" urlenc(h, 0)
+}
+
+function img_link(alt, src,   u) {
+    if (src == "" || src ~ /\/$/) return ""
+    u = abs_src(src)
+    if (u == "") return ""
+    return "[🖼️ " (alt == "" ? "imagem" : alt) "](" u ")"
+}
+
+function do_images(s,   out, m, st, ln, p, alt, src) {
+    out = ""
+    while (match(s, /!\[[^]]*\]\([^) \t]+([ \t]+"[^"]*")?\)/)) {
+        st = RSTART; ln = RLENGTH
+        m = substr(s, st, ln)
+        out = out substr(s, 1, st - 1)
+        s = substr(s, st + ln)
+        p = index(m, "](")
+        alt = substr(m, 3, p - 3)
+        src = substr(m, p + 2, length(m) - p - 2); sub(/[ \t].*$/, "", src)
+        out = out img_link(alt, src)
+    }
+    return out s
+}
+
+function do_links(s,   out, m, st, ln, p, label, href, r) {
+    out = ""
+    while (match(s, /\[[^]]+\]\([^)]+\)/)) {
+        st = RSTART; ln = RLENGTH
+        m = substr(s, st, ln)
+        out = out substr(s, 1, st - 1)
+        s = substr(s, st + ln)
+        p = index(m, "](")
+        label = substr(m, 2, p - 2)
+        href = substr(m, p + 2, length(m) - p - 2)
+        r = resolve_href(href)
+        out = out (r == "" ? label : "[" label "](" r ")")
+    }
+    return out s
+}
+
+# Imagens e links são reescritos; **negrito**, *itálico* e `código` já são
+# Markdown válido no Discord. Trechos entre crases ficam intocados.
+function inline(s,   out, st, ln) {
+    out = ""
+    while (match(s, /`[^`]+`/)) {
+        st = RSTART; ln = RLENGTH
+        out = out do_links(do_images(substr(s, 1, st - 1))) substr(s, st, ln)
+        s = substr(s, st + ln)
+    }
+    return out do_links(do_images(s))
+}
+
+function emit(kind, text) {
+    if (started && !(kind == "li" && prev == "li")) BODY = BODY "\n"
+    BODY = BODY text "\n"
+    prev = kind; started = 1
+}
+
+# Parágrafo: linhas seguidas viram uma só (espaço), exceto com BLOG_HARD ou
+# linha terminada em dois espaços / barra invertida (render_paragraph).
+function render_par(np,   k, raw, last, explicit, cur, cn, out, on) {
+    out = ""; on = 0; cur = ""; cn = 0
+    for (k = 1; k <= np; k++) {
+        raw = PL[k]; last = (k == np)
+        explicit = (!last && (raw ~ /  $/ || raw ~ /\\$/))
+        if (explicit) { sub(/[ \t\r]+$/, "", raw); sub(/\\+$/, "", raw); sub(/[ \t\r]+$/, "", raw) }
+        else raw = rtrim(raw)
+        cur = cn ? cur " " raw : raw; cn++
+        if (!last && (HARD || explicit)) {
+            out = out (on ? "\n" : "") inline(cur); on++
+            cur = ""; cn = 0
+        }
+    }
+    return out (on ? "\n" : "") inline(cur)
+}
+
+function split_cells(line, arr,   t, n, c) {
+    t = trim(line); sub(/^\|+/, "", t); sub(/\|+$/, "", t)
+    n = split(t, arr, "|")
+    for (c = 1; c <= n; c++) arr[c] = trim(arr[c])
+    return n
+}
+
+function pad(s, w,   n) {
+    n = w - u8len(s)
+    while (n-- > 0) s = s " "
+    return s
+}
+
+# Discord não tem tabela: vira bloco de código com colunas alinhadas.
+function render_table(nc, nr,   c, r, w, line, sep, out) {
+    for (c = 1; c <= nc; c++) {
+        w[c] = u8len(HC[c])
+        for (r = 1; r <= nr; r++) if (u8len(RC[r, c]) > w[c]) w[c] = u8len(RC[r, c])
+    }
+    line = ""; sep = ""
+    for (c = 1; c <= nc; c++) {
+        line = line (c > 1 ? " | " : "") pad(HC[c], w[c])
+        sep = sep (c > 1 ? "-+-" : "")
+        for (r = 0; r < w[c]; r++) sep = sep "-"
+    }
+    out = "```\n" rtrim(line) "\n" sep
+    for (r = 1; r <= nr; r++) {
+        line = ""
+        for (c = 1; c <= nc; c++) line = line (c > 1 ? " | " : "") pad(RC[r, c], w[c])
+        out = out "\n" rtrim(line)
+    }
+    return out "\n```"
+}
+
+{ sub(/\r$/, ""); L[++n] = $0 }
+
+END {
+    init()
+    SITE = ENVIRON["BLOG_SITE"]; DIR = ENVIRON["BLOG_DIR"]
+    HARD = (ENVIRON["BLOG_HARD"] == "1")
+    TITLE = tolower(trim(ENVIRON["BLOG_TITLE"]))
+    i = 1
+    while (i <= n) {
+        line = L[i]; t = trim(line)
+
+        # bloco de código
+        if (startswith(t, "```")) {
+            buf = t; i++
+            while (i <= n && !startswith(trim(L[i]), "```")) { buf = buf "\n" L[i]; i++ }
+            i++
+            emit("code", buf "\n```")
+            continue
+        }
+
+        # imagem em bloco; a 1ª "Capa do Post" vira a capa do embed
+        if (t ~ /^!\[[^]]*\]\([^) \t]+([ \t]+"[^"]*")?\)$/) {
+            p = index(t, "](")
+            alt = substr(t, 3, p - 3)
+            inner = substr(t, p + 2, length(t) - p - 2)
+            src = inner; sub(/[ \t].*$/, "", src)
+            cap = ""
+            if (match(inner, /"[^"]*"$/)) cap = substr(inner, RSTART + 1, RLENGTH - 2)
+            i++
+            if (alt == "Capa do Post" && !cover_done) {
+                cover_done = 1
+                if (src != "" && src !~ /\/$/) COVER = abs_src(src)
+                continue
+            }
+            if (src == "" || src ~ /\/$/) continue
+            l = img_link(alt, src)
+            if (l == "") continue
+            if (cap != "") l = l " — *" cap "*"
+            emit("p", l)
+            continue
+        }
+
+        # tabela: linha com "|" seguida da linha separadora ---|---
+        if (index(line, "|") && i + 1 <= n && L[i + 1] ~ /^[ \t]*\|?[ \t]*:?--+:?[ \t]*(\|[ \t]*:?--+:?[ \t]*)*\|?[ \t]*$/) {
+            delete HC; delete RC
+            nc = split_cells(line, HC)
+            i += 2; nr = 0
+            while (i <= n && trim(L[i]) != "" && index(L[i], "|")) {
+                nr++
+                k = split_cells(L[i], TMP)
+                for (c = 1; c <= k; c++) RC[nr, c] = TMP[c]
+                if (k > nc) nc = k
+                i++
+            }
+            emit("code", render_table(nc, nr))
+            continue
+        }
+
+        # "# " no corpo vira "##" (como o build.py: o h1 é o título do post);
+        # um "# " inicial igual ao título é descartado (o embed já o mostra)
+        if (startswith(line, "# ")) {
+            i++
+            if (!started && tolower(trim(substr(line, 3))) == TITLE) continue
+            emit("h", "## " inline(substr(line, 3)))
+            continue
+        }
+        if (startswith(line, "## ")) { emit("h", "## " inline(substr(line, 4))); i++; continue }
+        if (startswith(line, "### ")) { emit("h", "### " inline(substr(line, 5))); i++; continue }
+
+        # citação: linhas "> " seguidas formam um parágrafo só
+        if (startswith(line, "> ")) {
+            q = ""
+            while (i <= n && startswith(L[i], "> ")) { q = (q == "" ? "" : q " ") substr(L[i], 3); i++ }
+            emit("q", "> " inline(q))
+            continue
+        }
+
+        # lista
+        if (startswith(line, "- ")) { emit("li", "- " inline(substr(line, 3))); i++; continue }
+
+        # linha em branco
+        if (t == "") { i++; continue }
+
+        # parágrafo
+        np = 0; PL[++np] = line; i++
+        while (i <= n && trim(L[i]) != "" && !(startswith(L[i], "# ") || startswith(L[i], "## ") \
+               || startswith(L[i], "### ") || startswith(L[i], "> ") || startswith(L[i], "- ") \
+               || startswith(L[i], "```"))) {
+            PL[++np] = L[i]; i++
+        }
+        text = render_par(np)
+        if (trim(text) != "[[TOC]]") emit("p", text)
+    }
+    print "COVER:" COVER
+    printf "%s", BODY
+}
+AWK
+
+# Prepara um post do blog para envio. Usa/preenche variáveis do chamador
+# (escopo dinâmico): MARKDOWN_FILE, TIPO_LOWER, BLOG_FM, BLOG_BODY_START,
+# BLOG_URL, SITE_URL -> CONTENT, BLOG_TITLE, BLOG_COVER, BLOG_BYLINE.
+_blog_load_post() {
+    local stem parent title
+    stem="$(basename "$MARKDOWN_FILE")"; stem="${stem%.*}"
+    parent="$(basename "$(dirname "$(realpath "$MARKDOWN_FILE")")")"
+
+    title="${TITULO:-${BLOG_FM[title]:-}}"
+    [[ -z "$title" ]] && title="$stem"
+    BLOG_TITLE="$title"
+
+    # Link do post: só deduzido quando o arquivo está numa pasta "posts"
+    # (como em content/posts/); fora dela, use --url.
+    if [[ -z "$BLOG_URL" && "$parent" == "posts" ]]; then
+        BLOG_URL="$SITE_URL/posts/$(_urlencode "$stem").html"
+    fi
+
+    command -v awk &>/dev/null || { echo "Erro: 'awk' não está instalado."; return 1; }
+
+    local raw_body body words minutes
+    raw_body="$(tail -n +"$BLOG_BODY_START" "$MARKDOWN_FILE")"
+    words=$(printf '%s' "$raw_body" | wc -w)
+    minutes=$(_blog_reading_time "$words")
+
+    # Linha de byline, como no cabeçalho do post no site.
+    local date="${BLOG_FM[date]:-}" updated="${BLOG_FM[updated]:-}"
+    updated="$(_trim "${updated//[\"\']/}")"
+    local byline="" authorship classification
+    [[ -n "$date" ]] && byline="Publicado em: $(_blog_format_date "$date")"
+    [[ -n "$updated" ]] && byline+="${byline:+ · }Atualizado em: $(_blog_format_date "$updated")"
+    byline+="${byline:+ · }$minutes min de leitura"
+    local tags_raw="${BLOG_FM[tags]:-}" tag tags_out=""
+    local -a tag_arr
+    IFS=',' read -ra tag_arr <<< "$tags_raw"
+    for tag in "${tag_arr[@]}"; do
+        tag="$(_trim "$tag")"
+        [[ -n "$tag" ]] && tags_out+="${tags_out:+, }$tag"
+    done
+    [[ -n "$tags_out" ]] && byline+=" · $tags_out"
+    authorship="$(_blog_norm "${BLOG_FM[authorship]:-}")"
+    case "$authorship" in
+        human)        byline+=" · Feito por humano" ;;
+        ai-assisted)  byline+=" · Auxiliado por IA" ;;
+        ai-generated) byline+=" · Feito integralmente por IA" ;;
+    esac
+    classification="$(_blog_norm "${BLOG_FM[classification]:-}")"
+    case "$classification" in
+        "+14"|"14+"|teen) byline+=" · +14" ;;
+        "18+"|adult)      byline+=" · +18" ;;
+    esac
+    [[ "$(_blog_norm "${BLOG_FM[development]:-}")" == "true" ]] && byline+=" · Em desenvolvimento"
+    BLOG_BYLINE="*${byline}*"
+
+    # Quebra de linha simples vira quebra de linha em "breaks: true" e em
+    # posts com a tag Poesia (igual ao build.py); senão linhas seguidas
+    # formam um só parágrafo.
+    local hard=0
+    [[ "$(_blog_norm "${BLOG_FM[breaks]:-}")" =~ ^(true|1|yes|sim)$ ]] && hard=1
+    for tag in "${tag_arr[@]}"; do
+        [[ "$(_trim "${tag,,}")" == "poesia" ]] && hard=1
+    done
+
+    # Posts +18: no site o corpo fica atrás de uma confirmação de idade e não
+    # vai no HTML. Num webhook não há essa confirmação, então por padrão só
+    # saem título, resumo e link; --forcar-18 envia o texto (com confirmação).
+    local adult=0 conv first
+    [[ "$classification" == "18+" || "$classification" == "adult" ]] && adult=1
+
+    if (( adult && ! FORCE_ADULT )); then
+        local excerpt="${BLOG_FM[excerpt]:-}"
+        echo "Aviso: post +18 — enviando só título, resumo e link (o corpo fica atrás do age gate do blog). Use --forcar-18 para enviar o texto."
+        body="${excerpt}${excerpt:+$'\n\n'}🔒 Conteúdo +18: o texto completo está no blog."
+        BLOG_COVER=""
+    else
+        if (( adult )); then
+            local ok
+            read -rp "Post +18: enviar o texto completo ignora o age gate do blog. Confirma? [s/N] " ok
+            if [[ ! "$ok" =~ ^[Ss]$ ]]; then echo "Cancelado."; return 1; fi
+        fi
+        conv="$(printf '%s\n' "$raw_body" | LC_ALL=C \
+            BLOG_SITE="$SITE_URL" BLOG_DIR="$(dirname "$(realpath "$MARKDOWN_FILE")")" \
+            BLOG_HARD="$hard" BLOG_TITLE="${BLOG_FM[title]:-$stem}" awk "$_BLOG_AWK_PROG")" || return 1
+        first="${conv%%$'\n'*}"
+        BLOG_COVER="${first#COVER:}"
+        if [[ "$conv" == *$'\n'* ]]; then body="${conv#*$'\n'}"; else body=""; fi
+    fi
+
+    if [[ "$TIPO_LOWER" == "simples" ]]; then
+        CONTENT="**$title**"$'\n'"$BLOG_BYLINE"$'\n\n'"$body"
+        [[ -n "$BLOG_URL" ]] && CONTENT+=$'\n\n'"$BLOG_URL"
+    else
+        CONTENT="$BLOG_BYLINE"$'\n\n'"$body"
+    fi
+    return 0
+}
+
 # ---- Ajuda ------------------------------------------------------------------
 # send_msg --help             -> essencial (uso, tipos, opções principais)
 # send_msg --help <seção>     -> detalhe de uma seção (ver _send_msg_help_sections)
@@ -203,11 +685,12 @@ OPÇÕES PRINCIPAIS:
     --listar              Lista os destinos cadastrados
     -h, --help [seção]    Esta ajuda, ou o detalhe de uma seção
 
-EXEMPLO:
+EXEMPLOS:
     send_msg Elegante ./notas.md --to "Devs"
+    send_msg Elegante content/posts/Meu-Post.md       (post do blog, sem reescrever)
 
 MAIS DETALHES:  send_msg --help <seção>
-    tipos  opcoes  webhooks  ambiente  exemplos  tudo
+    tipos  opcoes  blog  webhooks  ambiente  exemplos  tudo
 EOF
 }
 
@@ -222,7 +705,8 @@ TIPOS DE MENSAGEM:
 PARÂMETROS POSICIONAIS:
     <Tipo>          Estilo visual da mensagem (obrigatório).
     <Arquivo.md>    Caminho do arquivo Markdown contendo o texto da mensagem.
-    [Título]        Título do Embed. Obrigatório apenas quando <Tipo> for "Dinamico".
+    [Título]        Título do Embed. Obrigatório apenas quando <Tipo> for "Dinamico"
+                    (a menos que o arquivo seja um post do blog com "title:").
 EOF
 }
 
@@ -239,6 +723,35 @@ OPÇÕES:
     --mention <texto>     Texto da menção no tipo Alerta.
     --color <cor>         Cor do embed em hex (#3498db) ou decimal (3447003).
     --listar              Exibe a lista de servidores/canais/plataformas cadastrados e encerra.
+    --raw                 Envia o arquivo exatamente como está (sem modo blog).
+    --blog                Força o modo blog num arquivo sem front matter.
+    --url <url>           Link do post (por padrão deduzido se o arquivo estiver em "posts/").
+    --forcar-18           Envia o corpo de posts +18 (pede confirmação). Ver: --help blog.
+EOF
+}
+
+_send_msg_help_blog() {
+    cat << 'EOF'
+MODO BLOG (posts do hgbits.github.io):
+    Um arquivo entra em modo blog se tem front matter (--- ... ---), está numa
+    pasta chamada "posts" ou se --blog foi passado. --raw desliga.
+
+    Do front matter são usados: title (título do embed), date/updated, tags,
+    authorship, classification, development, excerpt e breaks.
+    O link do post (MSG_SITE_URL/posts/<arquivo>.html) vira a url do embed.
+
+    O Markdown é convertido como o build.py entende:
+      - linhas seguidas viram um parágrafo; quebra só com "breaks: true", tag
+        Poesia, dois espaços ou "\" no fim da linha
+      - [[TOC]] é removido; "# " vira "##"; "# Título" inicial igual ao título sai
+      - ![Capa do Post](...) vira a capa do embed (Discord/Fluxer; Stoat não);
+        outras imagens viram links
+      - links para outro post .md viram a URL da página (se o .md existir ao
+        lado do arquivo); links que não dá pra resolver viram só o texto
+      - tabelas viram bloco de código alinhado
+
+    Posts "classification: 18+" saem só com título, resumo e link; o corpo
+    fica atrás do age gate do blog. --forcar-18 envia tudo (com confirmação).
 EOF
 }
 
@@ -269,7 +782,9 @@ _send_msg_help_ambiente() {
 CONFIGURAÇÃO E AMBIENTE:
     Arquivo de webhooks:  ~/.webhooks.txt  (ou MSG_WEBHOOKS_FILE)
     Arquivo de log:       ~/.webhooks.log  (ou MSG_WEBHOOKS_LOG)
-    Dependências:         'jq' e 'curl' devem estar instalados no sistema.
+    Site dos posts:       https://hgbits.github.io  (ou MSG_SITE_URL)
+    Dependências:         'jq' e 'curl' devem estar instalados no sistema
+                          ('awk' também, para o modo blog).
     Permissão:            o arquivo de webhooks guarda credenciais; use chmod 600.
 EOF
 }
@@ -288,6 +803,12 @@ EXEMPLOS:
 
     4. Listar os destinatários cadastrados:
        send_msg --listar
+
+    5. Encaminhar um post do blog como está (título, capa e link saem do post):
+       send_msg Elegante ~/hgbits.github.io/content/posts/Meu-Post.md --to "Devs"
+
+    6. Post fora de "posts/": informe o link você mesmo:
+       send_msg Dinamico ./rascunho.md --blog --url https://hgbits.github.io/posts/X.html
 EOF
 }
 
@@ -300,6 +821,8 @@ _send_msg_help() {
             _send_msg_help_tipos ;;
         opcoes|opções|opcao|opção|flags)
             _send_msg_help_opcoes ;;
+        blog|posts|post)
+            _send_msg_help_blog ;;
         webhooks|webhook|arquivo)
             _send_msg_help_webhooks ;;
         ambiente|config|configuracao|configuração)
@@ -310,12 +833,13 @@ _send_msg_help() {
             _send_msg_help_essencial; echo
             _send_msg_help_tipos; echo
             _send_msg_help_opcoes; echo
+            _send_msg_help_blog; echo
             _send_msg_help_webhooks; echo
             _send_msg_help_ambiente; echo
             _send_msg_help_exemplos ;;
         *)
             echo "Seção desconhecida: '$1'"
-            echo "Seções: tipos  opcoes  webhooks  ambiente  exemplos  tudo"
+            echo "Seções: tipos  opcoes  blog  webhooks  ambiente  exemplos  tudo"
             return 1 ;;
     esac
 }
@@ -330,6 +854,9 @@ send_msg() {
 
     # 2. Parse de flags (--to, --file, --listar, --help [seção], --mention, --color)
     local ONLY_LIST="" LISTAR=0 SHOW_HELP=0 HELP_SECTION="" COLOR_OVERRIDE=""
+    local RAW_MODE=0 FORCE_BLOG=0 URL_OVERRIDE="" FORCE_ADULT=0
+    local SITE_URL="${MSG_SITE_URL:-https://hgbits.github.io}"
+    SITE_URL="${SITE_URL%/}"
     local -a ATTACHMENTS=()
     local ARGS=()
     while [[ $# -gt 0 ]]; do
@@ -359,6 +886,16 @@ send_msg() {
                 COLOR_OVERRIDE="$2"; shift 2 ;;
             --color=*)
                 COLOR_OVERRIDE="${1#--color=}"; shift ;;
+            --raw)
+                RAW_MODE=1; shift ;;
+            --blog)
+                FORCE_BLOG=1; shift ;;
+            --forcar-18)
+                FORCE_ADULT=1; shift ;;
+            --url)
+                URL_OVERRIDE="$2"; shift 2 ;;
+            --url=*)
+                URL_OVERRIDE="${1#--url=}"; shift ;;
             --listar)
                 LISTAR=1; shift ;;
             *)
@@ -440,7 +977,7 @@ send_msg() {
     # 5. Leitura dos argumentos posicionais
     if [[ $# -lt 2 ]]; then
         echo "Uso incorreto."
-        echo "Sintaxe: send_msg <Tipo> <Arquivo.md> [Título] [--to nome] [-f anexo] [--listar]"
+        echo "Sintaxe: send_msg <Tipo> <Arquivo.md> [Título] [--to nome] [-f anexo] [--listar] [--raw|--blog] [--url link]"
         echo ""
         echo "Tipos disponíveis: Simples | Elegante | Alerta | Dinamico"
         echo "Use 'send_msg --help' (essencial) ou 'send_msg --help tudo' (completo)."
@@ -456,20 +993,47 @@ send_msg() {
         return 1
     fi
 
+    local TIPO_LOWER="${TIPO,,}"
+    if [[ "$TIPO_LOWER" != "simples" && "$TIPO_LOWER" != "elegante" && "$TIPO_LOWER" != "alerta" && "$TIPO_LOWER" != "dinamico" ]]; then
+        echo "Erro: Tipo '$TIPO' não reconhecido."
+        return 1
+    fi
+
+    # Modo blog: ligado se o arquivo tem front matter, está numa pasta
+    # "posts" ou --blog foi passado. --raw desliga e envia o arquivo como está.
+    local BLOG_MODE=0 BLOG_URL="$URL_OVERRIDE" BLOG_TITLE="" BLOG_COVER="" BLOG_BYLINE=""
+    local -A BLOG_FM=()
+    local BLOG_HAS_FM=0 BLOG_BODY_START=1
+    if [[ "$RAW_MODE" -eq 0 ]]; then
+        _blog_parse_frontmatter "$MARKDOWN_FILE"
+        if [[ "$FORCE_BLOG" -eq 1 || "$BLOG_HAS_FM" -eq 1 \
+            || "$(basename "$(dirname "$(realpath "$MARKDOWN_FILE")")")" == "posts" ]]; then
+            BLOG_MODE=1
+        fi
+    fi
+
     local CONTENT
-    CONTENT=$(cat "$MARKDOWN_FILE")
+    if [[ "$BLOG_MODE" -eq 1 ]]; then
+        _blog_load_post || return 1
+    else
+        CONTENT=$(cat "$MARKDOWN_FILE")
+    fi
     if [[ -z "$CONTENT" ]]; then
         echo "Erro: o arquivo '$MARKDOWN_FILE' está vazio."
         return 1
     fi
 
-    local TIPO_LOWER="${TIPO,,}"
-    if [[ "$TIPO_LOWER" == "dinamico" && -z "$TITULO" ]]; then
-        echo "Erro: O tipo 'Dinamico' exige um título como terceiro parâmetro."
-        return 1
+    # Título do embed. Modo blog: [Título] posicional (se houver) ou "title:"
+    # do front matter, em Elegante/Alerta/Dinamico. Fora do modo blog só o
+    # Dinamico tem título (comportamento de sempre).
+    local EMBED_TITLE=""
+    if [[ "$BLOG_MODE" -eq 1 ]]; then
+        [[ "$TIPO_LOWER" != "simples" ]] && EMBED_TITLE="$BLOG_TITLE"
+    elif [[ "$TIPO_LOWER" == "dinamico" ]]; then
+        EMBED_TITLE="$TITULO"
     fi
-    if [[ "$TIPO_LOWER" != "simples" && "$TIPO_LOWER" != "elegante" && "$TIPO_LOWER" != "alerta" && "$TIPO_LOWER" != "dinamico" ]]; then
-        echo "Erro: Tipo '$TIPO' não reconhecido."
+    if [[ "$TIPO_LOWER" == "dinamico" && -z "$EMBED_TITLE" ]]; then
+        echo "Erro: O tipo 'Dinamico' exige um título (3º parâmetro ou 'title:' no front matter)."
         return 1
     fi
 
@@ -511,40 +1075,24 @@ send_msg() {
                     payloads+=("$(jq -n --arg content "$c" '{content: $content}')")
                 done
                 ;;
-            elegante)
+            elegante|alerta|dinamico)
                 _split_chunks "$CONTENT" "$embed_limit"
-                for c in "${CHUNKS[@]}"; do
-                    local embed
-                    embed="$(_build_embed_json "$platform" "$c" "$EFFECTIVE_COLOR_PADRAO" "" "$TS")"
-                    payloads+=("$(jq -n --argjson e "$embed" '{embeds: [$e]}')")
-                done
-                ;;
-            alerta)
-                _split_chunks "$CONTENT" "$embed_limit"
+                local color="$EFFECTIVE_COLOR_PADRAO"
+                [[ "$TIPO_LOWER" == "alerta" ]] && color="$EFFECTIVE_COLOR_ALERTA"
                 local i=0
                 for c in "${CHUNKS[@]}"; do
-                    local embed
-                    embed="$(_build_embed_json "$platform" "$c" "$EFFECTIVE_COLOR_ALERTA" "" "$TS")"
+                    # título, link do post e capa só vão no 1º pedaço
+                    local embed e_title="" e_url="" e_img=""
                     if [[ $i -eq 0 ]]; then
+                        e_title="$EMBED_TITLE"; e_url="$BLOG_URL"; e_img="$BLOG_COVER"
+                    fi
+                    embed="$(_build_embed_json "$platform" "$c" "$color" "$e_title" "$TS" "$e_url" "$e_img")"
+                    if [[ "$TIPO_LOWER" == "alerta" && $i -eq 0 ]]; then
                         payloads+=("$(jq -n --arg mention "@everyone 🚨 $MENTION_TEXT" --argjson e "$embed" \
                             '{content: $mention, embeds: [$e]}')")
                     else
                         payloads+=("$(jq -n --argjson e "$embed" '{embeds: [$e]}')")
                     fi
-                    ((i++))
-                done
-                ;;
-            dinamico)
-                _split_chunks "$CONTENT" "$embed_limit"
-                local i=0
-                for c in "${CHUNKS[@]}"; do
-                    local embed
-                    if [[ $i -eq 0 ]]; then
-                        embed="$(_build_embed_json "$platform" "$c" "$EFFECTIVE_COLOR_PADRAO" "$TITULO" "$TS")"
-                    else
-                        embed="$(_build_embed_json "$platform" "$c" "$EFFECTIVE_COLOR_PADRAO" "" "$TS")"
-                    fi
-                    payloads+=("$(jq -n --argjson e "$embed" '{embeds: [$e]}')")
                     ((i++))
                 done
                 ;;
