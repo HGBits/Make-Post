@@ -1,12 +1,12 @@
 # Make-Post
 
-`send_msg` posta um arquivo Markdown em webhooks do Discord, Fluxer e Stoat, com um único comando para todas as plataformas. Também encaminha posts do blog (hgbits.github.io) direto, sem reescrever.
+`send_msg` publica arquivos Markdown no formato de posts do blog em webhooks do Discord, Fluxer e Stoat, com um único fluxo de processamento para todas as plataformas.
 
 ## 📥 Instalação
 
 Você pode utilizar o `send_msg` como uma função carregada no seu shell (~/.bashrc ou ~/.zshrc) ou salvar como um script executável no seu sistema.
 
-Dependências: `bash`, `jq`, `curl` e `awk` (o `awk` só é usado no modo blog).
+Dependências: `bash`, `jq`, `curl`, `awk`, `tail`, `wc`, `date` e `realpath`.
 
 Opção 1: Adicionar ao ~/.bashrc ou ~/.zshrc
 - Copie o código da função para o final do seu arquivo ~/.bashrc ou ~/.zshrc.
@@ -59,7 +59,7 @@ Opções:
 - `--mention <texto>`: texto da menção no tipo Alerta.
 - `--color <cor>`: cor do embed em hex (`#3498db`) ou decimal.
 - `--listar`: lista os destinos cadastrados.
-- `--raw`, `--blog`, `--url`, `--forcar-18`: ver modo blog abaixo.
+- `--url <url>`: define o link da publicação (por padrão deduzido se o arquivo estiver em `posts/`).
 - `-h, --help [seção]`: ajuda; seções: `tipos opcoes blog webhooks ambiente exemplos tudo`.
 
 Exemplos:
@@ -70,9 +70,9 @@ send_msg Dinamico ./release.md "Release v2.0" --to stoat
 send_msg Alerta ./build_log.txt -f ./build.zip --to "discord,fluxer"
 ```
 
-## 📝 Modo blog
+## 📝 Formato dos posts
 
-Posts do blog entram em modo blog automaticamente: o arquivo tem front matter (`---` ... `---`), está numa pasta chamada `posts` ou você passou `--blog`. `--raw` desliga e envia o arquivo como está. Arquivos sem front matter fora de `posts/` se comportam como sempre.
+Todo arquivo Markdown precisa começar com front matter válido (`---` ... `---`). Não há envio de Markdown bruto: todos os arquivos passam pelo conversor e pelas regras de publicação do blog. O caminho pode estar fora da pasta `posts/`; nesse caso, informe `--url` se precisar associar um link público.
 
 ```
 send_msg Elegante ~/hgbits.github.io/content/posts/Meu-Post.md --to "Devs"
@@ -87,7 +87,7 @@ O Markdown é convertido como o `build.py` do blog entende:
 - links para outro post `.md` viram a URL da página, se o arquivo existir ao lado; links que não dá pra resolver viram só o texto;
 - tabelas viram bloco de código alinhado.
 
-Posts com `classification: 18+` saem só com título, resumo e link: o blog esconde o corpo atrás de uma confirmação de idade, que um webhook não tem como reproduzir. `--forcar-18` envia o texto completo, depois de uma confirmação.
+Posts com `classification: 18+` sempre perguntam: **"Este post é +18. Deseja enviar o conteúdo junto com a publicação?"**. Com confirmação positiva, o corpo, a capa e os anexos locais são enviados normalmente. Com recusa, ou sem terminal interativo, somente o resumo, o aviso e o link são publicados; corpo, capa e anexos são omitidos em todos os destinos.
 
 ## ⚠️ Premissas não testadas
 

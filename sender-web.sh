@@ -33,8 +33,8 @@
 #     um anexo já enviado, não uma URL). Cabeçalhos (#, ##, ###) e links
 #     [texto](url) dentro do embed são renderizados pelo Discord; nas outras
 #     plataformas isso é assumido, não confirmado.
-#   - Posts +18 não têm o corpo enviado por padrão (ver --forcar-18): o blog
-#     os esconde atrás de um age gate que um webhook não tem como reproduzir.
+#   - Posts +18 exigem confirmação interativa antes de incluir conteúdo ou
+#     anexos; sem terminal, somente o aviso, a capa e o link são publicados.
 # ============================================================================
 
 # ---- Configuração por plataforma -------------------------------------------
@@ -197,6 +197,28 @@ _process_webhook_line() {
     LABEL_OUT="$label"
     PLATFORM_OUT="$platform"
     return 0
+}
+
+# Confirmação obrigatória para conteúdo +18. Nunca presume consentimento:
+# sem um TTY disponível, retorna recusa e mantém apenas aviso/link.
+_confirm_adult_content() {
+    local answer="" tty_fd
+    if [[ ! -t 0 && ! -t 1 && ! -t 2 ]]; then
+        echo "Aviso: sem terminal interativo; conteúdo +18 será omitido."
+        return 1
+    fi
+    if ! exec {tty_fd}<>/dev/tty 2>/dev/null; then
+        echo "Aviso: sem terminal interativo; conteúdo +18 será omitido."
+        return 1
+    fi
+    printf '%s ' 'Este post é +18. Deseja enviar o conteúdo junto com a publicação?' >&"$tty_fd"
+    if ! IFS= read -r -u "$tty_fd" answer; then
+        exec {tty_fd}>&-
+        echo "Aviso: não foi possível obter confirmação; conteúdo +18 será omitido."
+        return 1
+    fi
+    exec {tty_fd}>&-
+    [[ "$answer" =~ ^[Ss]$ ]]
 }
 
 # ---- Modo blog ----------------------------------------------------------------
@@ -630,23 +652,29 @@ _blog_load_post() {
         [[ "$(_trim "${tag,,}")" == "poesia" ]] && hard=1
     done
 
-    # Posts +18: no site o corpo fica atrás de uma confirmação de idade e não
-    # vai no HTML. Num webhook não há essa confirmação, então por padrão só
-    # saem título, resumo e link; --forcar-18 envia o texto (com confirmação).
+    # A decisão +18 é tomada uma única vez antes da distribuição aos destinos.
     local adult=0 conv first
     [[ "$classification" == "18+" || "$classification" == "adult" ]] && adult=1
 
-    if (( adult && ! FORCE_ADULT )); then
-        local excerpt="${BLOG_FM[excerpt]:-}"
-        echo "Aviso: post +18 — enviando só título, resumo e link (o corpo fica atrás do age gate do blog). Use --forcar-18 para enviar o texto."
-        body="${excerpt}${excerpt:+$'\n\n'}🔒 Conteúdo +18: o texto completo está no blog."
-        BLOG_COVER=""
-    else
-        if (( adult )); then
-            local ok
-            read -rp "Post +18: enviar o texto completo ignora o age gate do blog. Confirma? [s/N] " ok
-            if [[ ! "$ok" =~ ^[Ss]$ ]]; then echo "Cancelado."; return 1; fi
+    if (( adult )); then
+        local body_head
+        body_head="$(printf '%s\n' "$raw_body" | awk '
+            /^[[:space:]]*!\[Capa do Post\]\(/ { print; exit }
+        ')"
+        if [[ -n "$body_head" ]]; then
+            conv="$(printf '%s\n' "$body_head" | LC_ALL=C \
+                BLOG_SITE="$SITE_URL" BLOG_DIR="$(dirname "$(realpath "$MARKDOWN_FILE")")" \
+                BLOG_HARD="$hard" BLOG_TITLE="${BLOG_FM[title]:-$stem}" awk "$_BLOG_AWK_PROG")" || return 1
+            first="${conv%%$'\n'*}"
+            BLOG_COVER="${first#COVER:}"
         fi
+    fi
+
+    if (( adult && ! INCLUDE_ADULT_CONTENT )); then
+        local excerpt="${BLOG_FM[excerpt]:-}"
+        echo "Aviso: publicação +18 sem conteúdo; enviando apenas resumo, capa e link."
+        body="${excerpt}${excerpt:+$'\n\n'}🔒 Conteúdo +18: o texto completo está no blog."
+    else
         conv="$(printf '%s\n' "$raw_body" | LC_ALL=C \
             BLOG_SITE="$SITE_URL" BLOG_DIR="$(dirname "$(realpath "$MARKDOWN_FILE")")" \
             BLOG_HARD="$hard" BLOG_TITLE="${BLOG_FM[title]:-$stem}" awk "$_BLOG_AWK_PROG")" || return 1
@@ -723,18 +751,15 @@ OPÇÕES:
     --mention <texto>     Texto da menção no tipo Alerta.
     --color <cor>         Cor do embed em hex (#3498db) ou decimal (3447003).
     --listar              Exibe a lista de servidores/canais/plataformas cadastrados e encerra.
-    --raw                 Envia o arquivo exatamente como está (sem modo blog).
-    --blog                Força o modo blog num arquivo sem front matter.
     --url <url>           Link do post (por padrão deduzido se o arquivo estiver em "posts/").
-    --forcar-18           Envia o corpo de posts +18 (pede confirmação). Ver: --help blog.
 EOF
 }
 
 _send_msg_help_blog() {
     cat << 'EOF'
 MODO BLOG (posts do hgbits.github.io):
-    Um arquivo entra em modo blog se tem front matter (--- ... ---), está numa
-    pasta chamada "posts" ou se --blog foi passado. --raw desliga.
+    Todo arquivo Markdown precisa conter front matter válido (--- ... ---)
+    e é processado pelas regras do blog.
 
     Do front matter são usados: title (título do embed), date/updated, tags,
     authorship, classification, development, excerpt e breaks.
@@ -750,8 +775,9 @@ MODO BLOG (posts do hgbits.github.io):
         lado do arquivo); links que não dá pra resolver viram só o texto
       - tabelas viram bloco de código alinhado
 
-    Posts "classification: 18+" saem só com título, resumo e link; o corpo
-    fica atrás do age gate do blog. --forcar-18 envia tudo (com confirmação).
+    Posts "classification: 18+" exigem confirmação interativa. Se confirmado,
+    o conteúdo é enviado; se recusado ou sem terminal, somente resumo, capa
+    e link são publicados, sem anexos.
 EOF
 }
 
@@ -784,7 +810,7 @@ CONFIGURAÇÃO E AMBIENTE:
     Arquivo de log:       ~/.webhooks.log  (ou MSG_WEBHOOKS_LOG)
     Site dos posts:       https://hgbits.github.io  (ou MSG_SITE_URL)
     Dependências:         'jq' e 'curl' devem estar instalados no sistema
-                          ('awk' também, para o modo blog).
+                          ('awk' também, para converter os posts).
     Permissão:            o arquivo de webhooks guarda credenciais; use chmod 600.
 EOF
 }
@@ -804,11 +830,11 @@ EXEMPLOS:
     4. Listar os destinatários cadastrados:
        send_msg --listar
 
-    5. Encaminhar um post do blog como está (título, capa e link saem do post):
+    5. Publicar um post (título, capa e metadados saem do front matter):
        send_msg Elegante ~/hgbits.github.io/content/posts/Meu-Post.md --to "Devs"
 
     6. Post fora de "posts/": informe o link você mesmo:
-       send_msg Dinamico ./rascunho.md --blog --url https://hgbits.github.io/posts/X.html
+       send_msg Dinamico ./rascunho.md --url https://hgbits.github.io/posts/X.html
 EOF
 }
 
@@ -854,7 +880,7 @@ send_msg() {
 
     # 2. Parse de flags (--to, --file, --listar, --help [seção], --mention, --color)
     local ONLY_LIST="" LISTAR=0 SHOW_HELP=0 HELP_SECTION="" COLOR_OVERRIDE=""
-    local RAW_MODE=0 FORCE_BLOG=0 URL_OVERRIDE="" FORCE_ADULT=0
+    local URL_OVERRIDE="" INCLUDE_ADULT_CONTENT=1
     local SITE_URL="${MSG_SITE_URL:-https://hgbits.github.io}"
     SITE_URL="${SITE_URL%/}"
     local -a ATTACHMENTS=()
@@ -886,18 +912,15 @@ send_msg() {
                 COLOR_OVERRIDE="$2"; shift 2 ;;
             --color=*)
                 COLOR_OVERRIDE="${1#--color=}"; shift ;;
-            --raw)
-                RAW_MODE=1; shift ;;
-            --blog)
-                FORCE_BLOG=1; shift ;;
-            --forcar-18)
-                FORCE_ADULT=1; shift ;;
             --url)
                 URL_OVERRIDE="$2"; shift 2 ;;
             --url=*)
                 URL_OVERRIDE="${1#--url=}"; shift ;;
             --listar)
                 LISTAR=1; shift ;;
+            -*)
+                echo "Erro: opção desconhecida '$1'." >&2
+                return 2 ;;
             *)
                 ARGS+=("$1"); shift ;;
         esac
@@ -977,7 +1000,7 @@ send_msg() {
     # 5. Leitura dos argumentos posicionais
     if [[ $# -lt 2 ]]; then
         echo "Uso incorreto."
-        echo "Sintaxe: send_msg <Tipo> <Arquivo.md> [Título] [--to nome] [-f anexo] [--listar] [--raw|--blog] [--url link]"
+        echo "Sintaxe: send_msg <Tipo> <Arquivo.md> [Título] [--to nome] [-f anexo] [--listar] [--url link]"
         echo ""
         echo "Tipos disponíveis: Simples | Elegante | Alerta | Dinamico"
         echo "Use 'send_msg --help' (essencial) ou 'send_msg --help tudo' (completo)."
@@ -999,39 +1022,35 @@ send_msg() {
         return 1
     fi
 
-    # Modo blog: ligado se o arquivo tem front matter, está numa pasta
-    # "posts" ou --blog foi passado. --raw desliga e envia o arquivo como está.
-    local BLOG_MODE=0 BLOG_URL="$URL_OVERRIDE" BLOG_TITLE="" BLOG_COVER="" BLOG_BYLINE=""
+    # Fluxo único: todo Markdown precisa de front matter válido.
+    local BLOG_URL="$URL_OVERRIDE" BLOG_TITLE="" BLOG_COVER="" BLOG_BYLINE=""
     local -A BLOG_FM=()
     local BLOG_HAS_FM=0 BLOG_BODY_START=1
-    if [[ "$RAW_MODE" -eq 0 ]]; then
-        _blog_parse_frontmatter "$MARKDOWN_FILE"
-        if [[ "$FORCE_BLOG" -eq 1 || "$BLOG_HAS_FM" -eq 1 \
-            || "$(basename "$(dirname "$(realpath "$MARKDOWN_FILE")")")" == "posts" ]]; then
-            BLOG_MODE=1
+    if ! _blog_parse_frontmatter "$MARKDOWN_FILE"; then
+        echo "Erro: '$MARKDOWN_FILE' precisa começar com front matter válido (--- ... ---)."
+        return 1
+    fi
+
+    local classification
+    classification="$(_blog_norm "${BLOG_FM[classification]:-}")"
+    if [[ "$classification" == "18+" || "$classification" == "adult" ]]; then
+        if _confirm_adult_content; then
+            INCLUDE_ADULT_CONTENT=1
+        else
+            INCLUDE_ADULT_CONTENT=0
         fi
     fi
 
     local CONTENT
-    if [[ "$BLOG_MODE" -eq 1 ]]; then
-        _blog_load_post || return 1
-    else
-        CONTENT=$(cat "$MARKDOWN_FILE")
-    fi
+    _blog_load_post || return 1
     if [[ -z "$CONTENT" ]]; then
         echo "Erro: o arquivo '$MARKDOWN_FILE' está vazio."
         return 1
     fi
 
-    # Título do embed. Modo blog: [Título] posicional (se houver) ou "title:"
-    # do front matter, em Elegante/Alerta/Dinamico. Fora do modo blog só o
-    # Dinamico tem título (comportamento de sempre).
+    # Título do embed: título posicional, se informado, ou title do front matter.
     local EMBED_TITLE=""
-    if [[ "$BLOG_MODE" -eq 1 ]]; then
-        [[ "$TIPO_LOWER" != "simples" ]] && EMBED_TITLE="$BLOG_TITLE"
-    elif [[ "$TIPO_LOWER" == "dinamico" ]]; then
-        EMBED_TITLE="$TITULO"
-    fi
+    [[ "$TIPO_LOWER" != "simples" ]] && EMBED_TITLE="$BLOG_TITLE"
     if [[ "$TIPO_LOWER" == "dinamico" && -z "$EMBED_TITLE" ]]; then
         echo "Erro: O tipo 'Dinamico' exige um título (3º parâmetro ou 'title:' no front matter)."
         return 1
@@ -1107,8 +1126,13 @@ send_msg() {
         _PAYLOAD_DONE[$platform]=1
     }
 
+    local SEND_ATTACHMENTS=1
+    if [[ "${classification:-}" == "18+" || "${classification:-}" == "adult" ]] && (( ! INCLUDE_ADULT_CONTENT )); then
+        SEND_ATTACHMENTS=0
+        echo "Anexos omitidos porque o conteúdo +18 não foi autorizado."
+    fi
     echo "Preparando envio no modelo: $TIPO"
-    [[ ${#ATTACHMENTS[@]} -gt 0 ]] && echo "Anexos: ${ATTACHMENTS[*]} (só aplicados em Discord/Fluxer)"
+    (( SEND_ATTACHMENTS )) && [[ ${#ATTACHMENTS[@]} -gt 0 ]] && echo "Anexos: ${ATTACHMENTS[*]} (só aplicados em Discord/Fluxer)"
     echo "-----------------------------------"
 
     # 7. Processamento do arquivo de webhooks e envio
@@ -1138,7 +1162,7 @@ send_msg() {
         local n_payloads="${_PAYLOAD_COUNT[$platform]}"
 
         local usar_anexo=0
-        if [[ ${#ATTACHMENTS[@]} -gt 0 ]]; then
+        if (( SEND_ATTACHMENTS )) && [[ ${#ATTACHMENTS[@]} -gt 0 ]]; then
             if [[ "${PLATFORM_SUPPORTS_ATTACH[$platform]}" -eq 1 ]]; then
                 usar_anexo=1
             elif [[ -z "${_ATTACH_WARNED[$platform]:-}" ]]; then
