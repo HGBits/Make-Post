@@ -29,10 +29,12 @@ AJUDA
         return 1
     fi
 
-    if ! command -v python3 >/dev/null 2>&1; then
+    # type -P ignora funções/aliases do shell (ex.: wrappers lazy do pyenv).
+    local py3
+    py3="$(type -P python3)" || {
         printf 'Erro: Python 3 não está instalado.\n' >&2
         return 1
-    fi
+    }
 
     mkdir -p "$config"
 
@@ -45,35 +47,7 @@ AJUDA
         fi
     fi
 
-    # Cria o dicionário pessoal na primeira execução.
-    if [[ ! -f "$personal" ]]; then
-        cat > "$personal" <<'EOF'
-idéia
-idéias
-assembléia
-assembléias
-heróico
-heróica
-heróicos
-heróicas
-vôo
-vôos
-enjôo
-enjôos
-platéia
-platéias
-geléia
-geléias
-jóia
-jóias
-bóia
-bóias
-jibóia
-jibóias
-paranóia
-paranóias
-EOF
-    fi
+    [[ -f "$personal" ]] || : > "$personal"
 
     # O formato de -p é lista de palavras: remove a contagem herdada do .dic.
     sed -i '1{/^[0-9]\+$/d}' "$personal"
@@ -112,41 +86,46 @@ import re
 import sys
 from pathlib import Path
 
-formas = {
-    "ideia": "idéia",
-    "ideias": "idéias",
-    "assembleia": "assembléia",
-    "assembleias": "assembléias",
-    "heroico": "heróico",
-    "heroica": "heróica",
-    "heroicos": "heróicos",
-    "heroicas": "heróicas",
-    "voo": "vôo",
-    "voos": "vôos",
-    "enjoo": "enjôo",
-    "enjoos": "enjôos",
-    "plateia": "platéia",
-    "plateias": "platéias",
-    "geleia": "geléia",
-    "geleias": "geléias",
-    "joia": "jóia",
-    "joias": "jóias",
-    "boia": "bóia",
-    "boias": "bóias",
-    "jiboia": "jibóia",
-    "jiboias": "jibóias",
-    "paranoia": "paranóia",
-    "paranoias": "paranóias",
-    "epopeia": "epopéia",
-    "epopeias": "epopéias",
-    "creem": "crêem",
-    "deem": "dêem",
-    "leem": "lêem",
-    "veem": "vêem",
-    "preveem": "prevêem",
-    "descreem": "descrêem",
-    "releem": "relêem",
-}
+# Ortografia de 1943 (anterior ao Acordo de 1990). Formato: moderna:antiga.
+# Fonte única: alimenta a detecção e o dicionário pessoal do Hunspell.
+PARES = """
+ideia:idéia ideias:idéias assembleia:assembléia assembleias:assembléias
+plateia:platéia plateias:platéias geleia:geléia geleias:geléias
+epopeia:epopéia epopeias:epopéias odisseia:odisséia odisseias:odisséias
+estreia:estréia estreias:estréias europeia:européia europeias:européias
+colmeia:colméia colmeias:colméias diarreia:diarréia diarreias:diarréias
+Coreia:Coréia
+heroico:heróico heroica:heróica heroicos:heróicos heroicas:heróicas
+joia:jóia joias:jóias boia:bóia boias:bóias jiboia:jibóia jiboias:jibóias
+paranoia:paranóia paranoias:paranóias paranoico:paranóico
+paranoica:paranóica paranoicos:paranóicos paranoicas:paranóicas
+asteroide:asteróide asteroides:asteróides alcaloide:alcalóide
+alcaloides:alcalóides androide:andróide androides:andróides
+celuloide:celulóide apoio:apóio apoia:apóia apoiam:apóiam
+voo:vôo voos:vôos enjoo:enjôo enjoos:enjôos zoo:zôo zoos:zôos
+abencoo:abençôo perdoo:perdôo
+creem:crêem deem:dêem leem:lêem veem:vêem preveem:prevêem
+descreem:descrêem releem:relêem reveem:revêem proveem:provêem
+feiura:feiúra feiuras:feiúras baiuca:baiúca baiucas:baiúcas
+linguica:lingüiça linguicas:lingüiças linguista:lingüista
+linguistas:lingüistas linguistica:lingüística linguistico:lingüístico
+linguisticas:lingüísticas linguisticos:lingüísticos
+frequente:freqüente frequentes:freqüentes frequencia:freqüência
+frequencias:freqüências frequentar:freqüentar frequento:freqüento
+sequencia:seqüência sequencias:seqüências sequestro:seqüestro
+sequestros:seqüestros sequestrar:seqüestrar sequestrou:seqüestrou
+consequencia:conseqüência consequencias:conseqüências
+consequente:conseqüente consequentes:conseqüentes
+tranquilo:tranqüilo tranquila:tranqüila tranquilos:tranqüilos
+tranquilas:tranqüilas tranquilidade:tranqüilidade
+cinquenta:cinqüenta equidade:eqüidade equino:eqüino equinos:eqüinos
+delinquente:delinqüente delinquentes:delinqüentes unguento:ungüento
+aguentar:agüentar aguento:agüento aguentou:agüentou
+pinguim:pingüim pinguins:pingüins sagui:sagüi saguis:sagüis
+bilingue:bilíngüe bilingues:bilíngües
+"""
+formas = dict(p.split(":") for p in PARES.split())
+formas = {k.lower(): v for k, v in formas.items()}
 
 padrao = re.compile(
     r"(?<!\w)(" + "|".join(map(re.escape, formas)) + r")(?!\w)",
@@ -208,6 +187,11 @@ def ler(nome):
 
 modo = sys.argv[1]
 
+if modo == "dicionario":
+    for antiga in dict.fromkeys(dict(p.split(":") for p in PARES.split()).values()):
+        print(antiga)
+    sys.exit(0)
+
 if modo == "mascarar":
     linhas = ler(sys.argv[2])
     if linhas is None:
@@ -234,8 +218,11 @@ for nome in sys.argv[2:]:
 sys.exit(1 if achou else 0)
 PY
 
+    # Aceita no Hunspell todas as formas de 1943 da tabela acima (idempotente).
+    "$py3" -c "$py" dicionario | grep -vxFf "$personal" >> "$personal"
+
     # Detecta grafias modernas que possuem uma forma antiga conhecida.
-    python3 -c "$py" detectar "${arquivos[@]}" || status=1
+    "$py3" -c "$py" detectar "${arquivos[@]}" || status=1
 
     printf '\n--- Verificação ortográfica ---\n'
     if ((lista)); then
@@ -243,10 +230,16 @@ PY
         mdir="$(mktemp -d)"
         for f in "${arquivos[@]}"; do
             m="$mdir/$((i++))-$(basename -- "$f")"
-            python3 -c "$py" mascarar "$f" "$m" || continue
+            "$py3" -c "$py" mascarar "$f" "$m" || continue
             while IFS= read -r linha; do
                 status=1
-                printf '%s\n' "${linha/#"$m"/$f}"
+                linha="${linha/#"$m"/$f}"
+                # "arq:5: Locate: erro | Try: sugestão" -> "arq:5: erro -> sugestão"
+                if [[ $linha =~ ^(.*:[0-9]+:)\ Locate:\ (.*)\ \|\ Try:\ ?(.*)$ ]]; then
+                    printf '%s %s -> %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]:-?}"
+                else
+                    printf '%s\n' "$linha"
+                fi
             done < <(hunspell -i utf-8 -u3 -d "$dict" -p "$personal" "$m")
         done
         return "$status"
