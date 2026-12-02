@@ -1,5 +1,8 @@
 # Make-Post
 
+[ grafia.sh | Ferramenta para correção ortográfica, feita para usar edição anterior ao acordo ortográfico.]
+[ sender-web.sh | Ferramenta de Envio para Discord, Fluxer e Stoat.]
+
 `send_msg` publica arquivos Markdown no formato de posts do blog em webhooks do Discord, Fluxer e Stoat, com um único fluxo de processamento para todas as plataformas.
 
 ## 📥 Instalação
